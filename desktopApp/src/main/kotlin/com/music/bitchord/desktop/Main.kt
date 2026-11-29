@@ -96,6 +96,10 @@ private fun desktopMain(
     playbackService: DesktopPlaybackService,
 ) = application {
     val startup = remember { DesktopStartup() }
+    val x11WindowScale by rememberX11WindowScale()
+    if (DesktopScaleDiagnostics.enabled) {
+        LaunchedEffect(Unit) { withContext(Dispatchers.IO) { DesktopScaleDiagnostics.logEnvironment() } }
+    }
     var backgroundReady by remember { mutableStateOf(false) }
     DesktopStartupDiagnostics.once(DesktopStartupDiagnostics.Milestone.AWT_READY)
     DisposableEffect(Unit) { onDispose { DesktopApplicationResources.close() } }
@@ -106,6 +110,7 @@ private fun desktopMain(
         withContext(Dispatchers.IO) {
             runCatching { DesktopPresence.install(DesktopApplicationResources.owner) }
                 .onFailure { DesktopTrackLog.log("presence initialization failed: ${it.javaClass.simpleName}") }
+            DesktopAppleMusicCanvas.warmToken()
         }
     }
     // Closing puts the window away rather than ending the process, while there is a tray icon to
@@ -159,7 +164,7 @@ private fun desktopMain(
     }
     // Background transport services and PiP stay independent of main-window visibility.
     if (backgroundReady) DesktopBackgroundPlaybackHost(playbackService, pipHost)
-    DesktopPipHostWindow(pipHost)
+    DesktopPipHostWindow(pipHost, x11WindowScale)
     // Keep the main Window IN composition when hidden to tray or PiP, just like 1.9.3.
     // Its Compose page state, Home scroll and native peer survive show/hide cycles.
     // The playback engine stays process-owned; no stream or UI reconstruction on restore.
@@ -379,7 +384,10 @@ private fun desktopMain(
             }
         }
         DisposableEffect(composeWindow) {
-            onDispose { DesktopWindowsCaptionAppearance.detach(composeWindow) }
+            onDispose {
+                DesktopWindowsCaptionAppearance.detach(composeWindow)
+                if (DesktopPlatform.isWindows) DesktopWindowsNativeCaption.detach(composeWindow)
+            }
         }
         LaunchedEffect(raiseRequest) {
             if (raiseRequest == 0L) return@LaunchedEffect
@@ -413,6 +421,9 @@ private fun desktopMain(
                 repeat(10) {
                     if (DesktopWindowsCaptionAppearance.attach(composeWindow)) {
                         DesktopWindowBackdrop.apply()
+                        val initialTitleBarPx = (DesktopWindowsCaptionMetrics.INTEGRATED_TITLE_BAR_HEIGHT.value *
+                            composeWindow.graphicsConfiguration.defaultTransform.scaleY).roundToInt()
+                        DesktopWindowsNativeCaption.attach(composeWindow, initialTitleBarPx)
                         return@LaunchedEffect
                     }
                     delay(50)
@@ -436,13 +447,12 @@ private fun desktopMain(
                 )
             }
         }
-        // Apply app-wide UI scale inside Compose, preserving native window frame sizing
-        // and the monitor/accessibility font scale. Flyouts share the same density.
         val uiScalePercent by DesktopUiScaleSettings.percent.collectAsState()
         val systemDensity = LocalDensity.current
-        val uiDensity = remember(systemDensity, uiScalePercent) {
-            Density(systemDensity.density * (uiScalePercent / 100f), systemDensity.fontScale)
+        val uiDensity = remember(systemDensity, uiScalePercent, x11WindowScale) {
+            desktopContentDensity(systemDensity, uiScalePercent, x11WindowScale)
         }
+        LogDesktopWindowScale("main", composeWindow, systemDensity, uiDensity, uiScalePercent, x11WindowScale)
         // Only lyrics can opt out of the focus-based frame limiter; when the main window is
         // minimized or hidden, keep the frame loop suspended regardless of the preference.
         val animateLyricsWhileUnfocused by DesktopAppearanceSettings.animateLyricsWhileUnfocused.collectAsState()
@@ -453,9 +463,21 @@ private fun desktopMain(
             windowFocused = lyricsWindowFocused,
             animateWhenUnfocused = animateLyricsWhileUnfocused,
         )
+        val windowActions = remember(state) {
+            DesktopWindowActions(
+                onMinimize = { state.isMinimized = true },
+                onToggleMaximize = { DesktopWindowMode.toggleMaximized() },
+                onClose = { if (DesktopWindowVisibility.onCloseRequest()) exitApplication() },
+            )
+        }
+        val captionSystemDensity = remember(systemDensity) {
+            Density(systemDensity.density, fontScale = 1f)
+        }
         CompositionLocalProvider(
             LocalDensity provides uiDensity,
+            LocalDesktopSystemDensity provides captionSystemDensity,
             LocalLyricAnimationAllowed provides lyricsAnimationAllowed,
+            LocalDesktopWindowActions provides windowActions,
         ) {
             ProvideDesktopPresentationLifecycle(visible && !state.isMinimized) {
                 DesktopFlyoutHost {

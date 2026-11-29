@@ -116,6 +116,9 @@ import com.music.bitchord.ui.player.MeshPalette
 /** Desktop-only typography; Android keeps the original larger styles. */
 val LocalDesktopCompactHeadings = staticCompositionLocalOf { false }
 
+/** True when a platform titlebar spacer already sits directly above desktop page content (e.g. Windows integrated caption). */
+val LocalDesktopIntegratedTitleBar = staticCompositionLocalOf { false }
+
 /** Stable edge masking for desktop scrollable content. The mask is alpha-only, independent of the
  * foreground/background palette, and therefore looks correct in dark, light and Follow System.
  *
@@ -663,7 +666,14 @@ private fun HomeTitle(title: String, modifier: Modifier = Modifier) {
     val compactHeadings = LocalDesktopCompactHeadings.current
     val style = if (compactHeadings) MaterialTheme.typography.headlineLarge else MaterialTheme.typography.displayLarge
     val logoHeight = with(LocalDensity.current) { (style.fontSize * LOGO_TO_FONT).toDp() }
-    Column(modifier = modifier.padding(horizontal = PAGE_GUTTER, vertical = 8.dp)) {
+    Column(
+        modifier = modifier.padding(
+            start = PAGE_GUTTER,
+            end = PAGE_GUTTER,
+            top = if (LocalDesktopIntegratedTitleBar.current) 0.dp else 8.dp,
+            bottom = 8.dp,
+        ),
+    ) {
         if (!compactHeadings) {
             Icon(
                 painter = painterResource(Res.drawable.ic_logo),
