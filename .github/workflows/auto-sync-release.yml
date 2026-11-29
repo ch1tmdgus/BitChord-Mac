@@ -1,0 +1,239 @@
+name: Auto sync upstream + build macOS + release
+
+# 1. Merges the upstream repo's default branch into this fork's default branch.
+# 2. If anything new came in, builds an Apple Silicon and an Intel .dmg.
+# 3. Publishes both to a new GitHub Release.
+#
+# Runs daily, or on demand from the Actions tab ("Run workflow", tick "force" to build even when
+# upstream has nothing new).
+
+on:
+  schedule:
+    - cron: "17 3 * * *"   # every day 03:17 UTC (12:17 KST)
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build and release even if upstream has nothing new"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-sync-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: Bntagaaa/BitChord-Desktop-Revived
+
+jobs:
+  sync:
+    name: Merge upstream
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.merge.outputs.build }}
+      sha: ${{ steps.merge.outputs.sha }}
+      version: ${{ steps.merge.outputs.version }}
+      tag: ${{ steps.merge.outputs.tag }}
+      upstream_sha: ${{ steps.merge.outputs.upstream_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Merge upstream default branch
+        id: merge
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          UP_BRANCH=$(gh api "repos/$UPSTREAM_REPO" --jq .default_branch)
+          echo "Upstream default branch: $UP_BRANCH"
+          git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
+          git fetch --tags upstream "$UP_BRANCH:refs/remotes/upstream/$UP_BRANCH"
+
+          UP_SHA=$(git rev-parse "upstream/$UP_BRANCH")
+          BEHIND=$(git rev-list --count "HEAD..upstream/$UP_BRANCH")
+          echo "Commits behind upstream: $BEHIND"
+
+          # A label for the build: the branch if it looks like a version, else the latest tag.
+          if [[ "$UP_BRANCH" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            VER="$UP_BRANCH"
+          else
+            VER=$(git describe --tags --abbrev=0 "upstream/$UP_BRANCH" 2>/dev/null || true)
+            VER="${VER#v}"
+            [ -n "$VER" ] || VER="1.0.0"
+          fi
+
+          BUILD=false
+          if [ "$BEHIND" -gt 0 ]; then
+            set +e
+            git merge --no-commit --no-ff "upstream/$UP_BRANCH"
+            set -e
+
+            # Never take upstream's workflow files: pushing them needs a token with extra
+            # permissions, and this fork keeps its own.
+            git checkout HEAD -- .github/workflows 2>/dev/null || true
+            ADDED=$(git diff --cached --name-only --diff-filter=A -- .github/workflows || true)
+            if [ -n "$ADDED" ]; then echo "$ADDED" | xargs git rm -f -q; fi
+
+            # README: keep this fork's own.
+            if git diff --name-only --diff-filter=U | grep -qx "README.md"; then
+              git checkout --ours README.md
+              git add README.md
+            fi
+
+            CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+            if [ -n "$CONFLICTS" ]; then
+              echo "::error::Merge conflicts need a human. Files: $(echo $CONFLICTS | tr '\n' ' ')"
+              git merge --abort || true
+              exit 1
+            fi
+
+            git commit -m "Merge upstream/$UP_BRANCH (auto)"
+            if ! grep -q "hostIsMac" desktopApp/build.gradle.kts; then
+              echo "::error::The macOS build settings are gone from desktopApp/build.gradle.kts after the merge."
+              exit 1
+            fi
+            git push origin "HEAD:${{ github.event.repository.default_branch }}"
+            BUILD=true
+          elif [ "${FORCE:-false}" = "true" ]; then
+            BUILD=true
+          fi
+
+          {
+            echo "build=$BUILD"
+            echo "sha=$(git rev-parse HEAD)"
+            echo "version=$VER"
+            echo "upstream_sha=$UP_SHA"
+            echo "tag=mac-${VER}-${UP_SHA:0:7}"
+          } >> "$GITHUB_OUTPUT"
+
+  dmg:
+    name: dmg (${{ matrix.arch }})
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-latest
+          - arch: x64
+            runner: macos-15-intel
+    env:
+      BITCHORD_DESKTOP_ONLY: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Make .icns from AppIcon.png
+        shell: bash
+        run: |
+          set -euo pipefail
+          src=desktopApp/packaging/icons/AppIcon.png
+          set_dir=$RUNNER_TEMP/AppIcon.iconset
+          mkdir -p "$set_dir"
+          for s in 16 32 128 256 512; do
+            sips -z $s $s "$src" --out "$set_dir/icon_${s}x${s}.png" >/dev/null
+            d=$((s*2))
+            sips -z $d $d "$src" --out "$set_dir/icon_${s}x${s}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$set_dir" -o "$RUNNER_TEMP/AppIcon.icns"
+
+      - name: Build Now Playing library (media keys / Control Center)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f desktopApp/native/nowplaying/nowplaying_mac.mm ]; then
+            mkdir -p desktopApp/src/main/resources/native
+            clang++ -std=c++17 -O2 -fobjc-arc -dynamiclib -mmacosx-version-min=11.0 \
+              -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/darwin" \
+              -framework Foundation -framework AppKit -framework MediaPlayer \
+              -o desktopApp/src/main/resources/native/libbitchord_nowplaying.dylib \
+              desktopApp/native/nowplaying/nowplaying_mac.mm
+          else
+            echo "No Now Playing source in this checkout; building without it."
+          fi
+
+      - name: Package dmg
+        shell: bash
+        run: |
+          ./gradlew :desktopApp:packageDmg \
+            -Pbitchord.target=macos \
+            -Pbitchord.macArch=${{ matrix.arch }} \
+            -Pbitchord.version="${{ needs.sync.outputs.version }}-mac" \
+            -Pbitchord.macIcon="$RUNNER_TEMP/AppIcon.icns" \
+            --no-daemon --stacktrace
+
+      - name: Name the dmg
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          f=$(ls desktopApp/build/compose/binaries/main/dmg/*.dmg | head -n 1)
+          cp "$f" "out/BitChord-${{ needs.sync.outputs.version }}-mac-${{ matrix.arch }}.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.arch }}
+          path: out/*.dmg
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [sync, dmg]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dmg-*
+          merge-multiple: true
+
+      - name: Create release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.sync.outputs.tag }}
+          VER: ${{ needs.sync.outputs.version }}
+          UP_SHA: ${{ needs.sync.outputs.upstream_sha }}
+          TARGET: ${{ needs.sync.outputs.sha }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<NOTES
+          Unofficial community macOS build of BitChord Desktop Revived ${VER}, built automatically from upstream commit \`${UP_SHA:0:7}\`.
+
+          - Apple Silicon (M1 and later): \`*-mac-arm64.dmg\`
+          - Intel: \`*-mac-x64.dmg\`
+
+          Not code-signed. After copying to /Applications, run:
+
+          \`\`\`
+          xattr -cr /Applications/BitChord.app
+          \`\`\`
+          NOTES
+          # Re-running for the same upstream commit replaces that release.
+          gh release delete "$TAG" --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" || true
+          gh release create "$TAG" dist/*.dmg \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$TARGET" \
+            --title "BitChord ${VER} (macOS, ${UP_SHA:0:7})" \
+            --notes-file notes.md
