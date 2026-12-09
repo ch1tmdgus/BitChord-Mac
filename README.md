@@ -8,7 +8,7 @@
 
 <h1>BitChord Mac</h1>
 
-**A desktop music experience, refined.**
+**A desktop Youtube Music Client, with aesthetics inspired by Apple Music.**
 
 **BitChord Mac** is a community-maintained YouTube Music desktop app for macOS, based on BitChord Desktop Revived. It brings together a polished interface, immersive playback, and desktop-first controls.
 
